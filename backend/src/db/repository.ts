@@ -562,6 +562,10 @@ export class PostgresRepository implements Repository {
         : databaseUrlOrPool;
   }
 
+  getPool(): pg.Pool {
+    return this.pool;
+  }
+
   async ensureSchema(): Promise<MigrationResult> {
     return runDatabaseMigrations(this.pool);
   }
@@ -641,20 +645,33 @@ export class PostgresRepository implements Repository {
           batch.createdAt,
         ],
       );
-      for (const u of units) {
+      const chunkSize = 1000;
+      for (let i = 0; i < units.length; i += chunkSize) {
+        const chunk = units.slice(i, i + chunkSize);
+        const unitIds: string[] = [];
+        const brands: string[] = [];
+        const batchIds: string[] = [];
+        const serials: string[] = [];
+        const serialHashes: string[] = [];
+        const secretHashes: string[] = [];
+        const encryptedSecrets: (string | null)[] = [];
+        const proofs: string[] = [];
+
+        for (const u of chunk) {
+          unitIds.push(u.unitId);
+          brands.push(u.brand);
+          batchIds.push(u.batchId);
+          serials.push(u.serial);
+          serialHashes.push(u.serialHash);
+          secretHashes.push(u.secretHash);
+          encryptedSecrets.push(u.encryptedSecret);
+          proofs.push(JSON.stringify(u.proof));
+        }
+
         await client.query(
           `INSERT INTO batch_units (unit_id, brand, batch_id, serial, serial_hash, secret_hash, encrypted_secret, proof)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)`,
-          [
-            u.unitId,
-            u.brand,
-            u.batchId,
-            u.serial,
-            u.serialHash,
-            u.secretHash,
-            u.encryptedSecret,
-            JSON.stringify(u.proof),
-          ],
+           SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::jsonb[])`,
+          [unitIds, brands, batchIds, serials, serialHashes, secretHashes, encryptedSecrets, proofs],
         );
       }
       await client.query("COMMIT");

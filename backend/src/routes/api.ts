@@ -22,6 +22,7 @@ import { buildProductionBatch } from "../services/merkle.js";
 import { formatPrintableExport, toCsvExport } from "../services/qr.js";
 import type { RelayerService } from "../services/relayer.js";
 import {
+  SorobanRpcError,
   type SorobanTransactionService,
   computeDeterministicPasskeyAddress,
 } from "../services/soroban-tx.js";
@@ -62,6 +63,21 @@ function anonymizeAddress(addr: string): string {
 
 export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVariables }> {
   const router = new Hono<{ Variables: AppVariables }>();
+
+  router.onError((err, c) => {
+    if (err instanceof SorobanRpcError) {
+      const status = err.code === "TX_TIMEOUT" ? 504 : 502;
+      return c.json(
+        {
+          error: err.message,
+          code: err.code,
+          ...(err.txHash ? { txHash: err.txHash } : {}),
+        },
+        status,
+      );
+    }
+    throw err;
+  });
 
   const adminAccounts = new Set<string>(
     (deps.config.adminAccounts ?? [])
@@ -111,7 +127,7 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
   const rateLimitWrite = (bucketPrefix: string) => {
     return async (c: Context<{ Variables: AppVariables }>, next: () => Promise<void>) => {
       const caller = c.get("callerAccount") || getCallerIp(c);
-      const decision = deps.rateLimiter.check(`${bucketPrefix}:${caller}`);
+      const decision = await deps.rateLimiter.check(`${bucketPrefix}:${caller}`);
       c.header("X-RateLimit-Limit", String(decision.limit));
       c.header("X-RateLimit-Remaining", String(decision.remaining));
       c.header("X-RateLimit-Reset", String(decision.resetAtSec));
@@ -151,7 +167,7 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       return c.json({ error: "Invalid account", details: parsed.error.flatten() }, 400);
     }
     try {
-      const challenge = deps.auth.createChallenge(parsed.data.account);
+      const challenge = await deps.auth.createChallenge(parsed.data.account);
       return c.json(challenge);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : "Bad request" }, 400);
@@ -175,7 +191,7 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       return c.json({ error: "Invalid payload", details: parsed.error.flatten() }, 400);
     }
     try {
-      const pending = deps.auth.peekChallenge(parsed.data.nonce);
+      const pending = await deps.auth.peekChallenge(parsed.data.nonce);
       let assertion: PasskeyAssertionInput | undefined = parsed.data.passkeyAssertion
         ? {
             publicKeyHex: parsed.data.passkeyAssertion.publicKeyHex ?? "",
@@ -200,7 +216,7 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
         }
       }
 
-      const token = deps.auth.verifyChallenge(
+      const token = await deps.auth.verifyChallenge(
         parsed.data.nonce,
         parsed.data.signature,
         3600,
@@ -364,14 +380,14 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       );
     }
 
-    await deps.repo.upsertBrand({ ...brand, verified: true });
-
     const txReceipt = await deps.sorobanTx.relayContractCall({
       contractId: deps.config.registryContractId,
       method: "verify_brand",
       args: [Address.fromString(caller).toScVal(), xdr.ScVal.scvBool(true)],
       useAdminSigner: true,
     });
+
+    await deps.repo.upsertBrand({ ...brand, verified: true });
 
     return c.json({
       verified: true,
@@ -1298,8 +1314,8 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     const caller = c.get("callerAccount");
     const ip = getCallerIp(c);
     if (
-      !deps.rateLimiter.allow(`sponsor:${caller}`) ||
-      !deps.rateLimiter.allow(`sponsor-ip:${ip}`)
+      !(await deps.rateLimiter.allow(`sponsor:${caller}`)) ||
+      !(await deps.rateLimiter.allow(`sponsor-ip:${ip}`))
     ) {
       return c.json({ error: "RateLimitExceeded" }, 429);
     }
@@ -1326,6 +1342,17 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       }
       return c.json(sponsored);
     } catch (err) {
+      if (err instanceof SorobanRpcError) {
+        const status = err.code === "TX_TIMEOUT" ? 504 : 502;
+        return c.json(
+          {
+            error: err.message,
+            code: err.code,
+            ...(err.txHash ? { txHash: err.txHash } : {}),
+          },
+          status,
+        );
+      }
       const msg = err instanceof Error ? err.message : "SponsorshipFailed";
       const code = msg === "SponsorQuotaExceeded" ? 429 : 400;
       return c.json({ error: msg }, code);
