@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { Address, Keypair, StrKey, xdr } from "@stellar/stellar-sdk";
 import {
   computeLeaf,
@@ -20,6 +21,7 @@ import {
 } from "../services/auth.js";
 import { buildProductionBatch } from "../services/merkle.js";
 import { formatPrintableExport, toCsvExport } from "../services/qr.js";
+import type { MetricsRegistry } from "../services/metrics.js";
 import type { RelayerService } from "../services/relayer.js";
 import {
   SorobanRpcError,
@@ -41,6 +43,7 @@ export interface ApiDependencies {
   relayer: RelayerService;
   sorobanTx: SorobanTransactionService;
   ttlWorker: TtlMaintenanceWorker;
+  metrics?: MetricsRegistry;
   tomlFetch?: typeof fetch;
 }
 
@@ -132,6 +135,7 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       c.header("X-RateLimit-Remaining", String(decision.remaining));
       c.header("X-RateLimit-Reset", String(decision.resetAtSec));
       if (!decision.allowed) {
+        deps.metrics?.recordRateLimitRejection(bucketPrefix);
         return c.json({ error: "RateLimitExceeded" }, 429);
       }
       await next();
@@ -142,17 +146,19 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
     signedTxXdr: string | undefined,
     callerAccount: string,
     callerIp: string,
-  ): Promise<{ sponsoredTxHash: string; feeBumpTxXdr: string } | null> => {
+  ): Promise<{ sponsoredTxHash: string; feeBumpTxXdr: string; ledger: number } | null> => {
     if (!signedTxXdr) return null;
     const sponsored = await deps.relayer.sponsorFeeBump({
       innerTxXdr: signedTxXdr,
       callerAccount,
       callerIp,
     });
+    deps.metrics?.recordSponsorStroops(sponsored.feeChargedStroops);
     const submission = await deps.sorobanTx.submitSponsoredEnvelope(sponsored.feeBumpTxXdr);
     return {
       sponsoredTxHash: submission.txHash,
       feeBumpTxXdr: sponsored.feeBumpTxXdr,
+      ledger: submission.ledger,
     };
   };
 
@@ -785,11 +791,11 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       batchId: unit.batchId,
       type: "unit_flagged",
       data: { reason_hash: reasonHash },
-      ledger: Date.now(),
+      ledger: sponsored?.ledger ?? 0,
       txHash:
         sponsored?.sponsoredTxHash ??
         sha256(`flag:${unit.unitId}:${reasonHash}`).toString("hex"),
-      finalized: true,
+      finalized: Boolean(sponsored),
       createdAt: new Date().toISOString(),
     });
     return c.json({
@@ -862,9 +868,9 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
         batchId,
         type: "duplicate_attempt",
         data: { caller: firstOwner },
-        ledger: Date.now(),
+        ledger: 0,
         txHash: sha256(`dup:${unitIdHex}:${updatedDuplicates}`).toString("hex"),
-        finalized: true,
+        finalized: false,
         createdAt: new Date().toISOString(),
       });
       return c.json(
@@ -906,9 +912,9 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       batchId,
       type: "unit_activated",
       data: { owner: firstOwner, warranty_expiry: warrantyExpiry },
-      ledger: Date.now(),
+      ledger: sponsored?.ledger ?? 0,
       txHash: sponsored?.sponsoredTxHash ?? sha256(`act:${unitIdHex}`).toString("hex"),
-      finalized: true,
+      finalized: Boolean(sponsored),
       createdAt: new Date().toISOString(),
     });
 
@@ -964,7 +970,7 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
 
     const generatedCode = parsed.data.codeHash
       ? null
-      : sha256(`${unit.unitId}:${Date.now()}:${Math.random()}`).toString("hex").slice(0, 16).toUpperCase();
+      : randomBytes(16).toString("hex").toUpperCase();
     const codeHash =
       parsed.data.codeHash ?? sha256(generatedCode!).toString("hex");
     const expiresAt = Math.floor(Date.now() / 1000) + parsed.data.ttlSeconds;
@@ -981,11 +987,11 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       batchId: unit.batchId,
       type: "transfer_offered",
       data: { code_hash: codeHash, expires_at: expiresAt },
-      ledger: Date.now(),
+      ledger: sponsored?.ledger ?? 0,
       txHash:
         sponsored?.sponsoredTxHash ??
         sha256(`offer:${unit.unitId}:${expiresAt}`).toString("hex"),
-      finalized: true,
+      finalized: Boolean(sponsored),
       createdAt: new Date().toISOString(),
     });
 
@@ -1049,11 +1055,11 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       batchId: unit.batchId,
       type: "unit_transferred",
       data: { from: previousOwner, to: caller },
-      ledger: Date.now(),
+      ledger: sponsored?.ledger ?? 0,
       txHash:
         sponsored?.sponsoredTxHash ??
         sha256(`xfer:${unit.unitId}:${caller}:${Date.now()}`).toString("hex"),
-      finalized: true,
+      finalized: Boolean(sponsored),
       createdAt: new Date().toISOString(),
     });
 
@@ -1143,11 +1149,11 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       batchId: unit.batchId,
       type: "claim_filed",
       data: { claim_id: claimId, service_center: parsed.data.serviceCenter },
-      ledger: Date.now(),
+      ledger: sponsored?.ledger ?? 0,
       txHash:
         sponsored?.sponsoredTxHash ??
         sha256(`claim:${unit.unitId}:${claimId}`).toString("hex"),
-      finalized: true,
+      finalized: Boolean(sponsored),
       createdAt: new Date().toISOString(),
     });
 
@@ -1230,11 +1236,11 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
         outcome: parsed.data.outcome,
         report_hash: parsed.data.reportHash,
       },
-      ledger: Date.now(),
+      ledger: sponsored?.ledger ?? 0,
       txHash:
         sponsored?.sponsoredTxHash ??
         sha256(`resolve:${unit.unitId}:${claimId}`).toString("hex"),
-      finalized: true,
+      finalized: Boolean(sponsored),
       createdAt: new Date().toISOString(),
     });
 
@@ -1317,6 +1323,7 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
       !(await deps.rateLimiter.allow(`sponsor:${caller}`)) ||
       !(await deps.rateLimiter.allow(`sponsor-ip:${ip}`))
     ) {
+      deps.metrics?.recordRateLimitRejection("sponsor");
       return c.json({ error: "RateLimitExceeded" }, 429);
     }
 
@@ -1335,6 +1342,7 @@ export function createV1Router(deps: ApiDependencies): Hono<{ Variables: AppVari
         callerAccount: caller,
         callerIp: ip,
       });
+      deps.metrics?.recordSponsorStroops(sponsored.feeChargedStroops);
 
       if (parsed.data.submit) {
         const submission = await deps.sorobanTx.submitSponsoredEnvelope(sponsored.feeBumpTxXdr);

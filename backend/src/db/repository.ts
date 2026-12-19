@@ -168,6 +168,8 @@ export interface Repository {
   getPasskeyWalletByAddress(walletAddress: string): Promise<PasskeyWalletRecord | null>;
 
   getProvenanceGraph(unitId: string): Promise<ProvenanceGraph>;
+  ping?(): Promise<boolean>;
+  close?(): Promise<void>;
 }
 
 export class InMemoryRepository implements Repository {
@@ -178,6 +180,10 @@ export class InMemoryRepository implements Repository {
   protected readonly units = new Map<string, UnitRecord>();
   protected readonly events = new Map<string, UnitEventRecord>();
   protected readonly offers = new Map<string, TransferOfferCache>();
+
+  async ping(): Promise<boolean> {
+    return true;
+  }
   protected readonly claims = new Map<string, ClaimRecord>();
   protected readonly files = new Map<string, FileMetadataRecord>();
   protected readonly scans = new Map<string, number>();
@@ -346,7 +352,11 @@ export class InMemoryRepository implements Repository {
   async getUnitEvents(unitId: string): Promise<UnitEventRecord[]> {
     return [...this.events.values()]
       .filter((e) => e.unitId === unitId)
-      .sort((a, b) => a.ledger - b.ledger);
+      .sort((a, b) => {
+        const timeDiff = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+        if (timeDiff !== 0) return timeDiff;
+        return a.ledger - b.ledger;
+      });
   }
 
   async setTransferOffer(offer: TransferOfferCache): Promise<void> {
@@ -572,6 +582,15 @@ export class PostgresRepository implements Repository {
 
   async close(): Promise<void> {
     await this.pool.end();
+  }
+
+  async ping(): Promise<boolean> {
+    try {
+      await this.pool.query("SELECT 1");
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async upsertBrand(brand: BrandRecord): Promise<void> {
@@ -912,7 +931,7 @@ export class PostgresRepository implements Repository {
 
   async getUnitEvents(unitId: string): Promise<UnitEventRecord[]> {
     const res = await this.pool.query(
-      `SELECT * FROM unit_events WHERE unit_id = $1 ORDER BY ledger ASC, created_at ASC`,
+      `SELECT * FROM unit_events WHERE unit_id = $1 ORDER BY created_at ASC, ledger ASC`,
       [unitId],
     );
     return res.rows.map((row) => ({

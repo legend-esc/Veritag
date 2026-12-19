@@ -188,6 +188,28 @@ export class SorobanTransactionService {
     throw new SorobanRpcError("RPC_UNAVAILABLE", `${label}:${msg}`, { cause: lastErr });
   }
 
+  isLiveRpcEnabled(): boolean {
+    return this.liveRpcEnabled;
+  }
+
+  /**
+   * Probes Soroban RPC health when live RPC is enabled or explicitly requested.
+   */
+  async checkHealth(): Promise<{ ok: boolean; status: string }> {
+    try {
+      const res = await this.server.getHealth();
+      return {
+        ok: res.status === "healthy",
+        status: res.status,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        status: err instanceof Error ? err.message : "unreachable",
+      };
+    }
+  }
+
   /**
    * Simulates a read-only Soroban contract method call against Soroban RPC.
    */
